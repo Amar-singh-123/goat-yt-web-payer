@@ -828,7 +828,10 @@
 
     function applyLayout() {
       if (OPT.accent) document.documentElement.style.setProperty('--accent', '#' + OPT.accent);
-      if (!OPT.showControls) document.getElementById('controls').classList.add('hidden');
+      if (!OPT.showControls) {
+        document.getElementById('controls').classList.add('hidden');
+        document.getElementById('center-action-layer').style.display = 'none';
+      }
       if (!OPT.showSeek) document.getElementById('seek-row').style.display = 'none';
       if (!OPT.showVolume) document.getElementById('left-group').style.display = 'none';
       if (!OPT.showRewind) { document.getElementById('rewind-btn').style.display = 'none'; document.getElementById('forward-btn').style.display = 'none'; }
@@ -1187,11 +1190,13 @@
     var controlsEl = document.getElementById('controls');
     var centerLayer = document.getElementById('center-action-layer');
     function showControlsBar(persist) {
+      if (!OPT.showControls) return;
       controlsEl.classList.remove('faded');
       centerLayer.classList.remove('faded');
       scheduleAutoHide(persist);
     }
     function toggleControlsBar() {
+      if (!OPT.showControls) return;
       if (!playerReady || player.getPlayerState() !== 1) return;
       controlsEl.classList.toggle('faded');
       centerLayer.classList.toggle('faded');
@@ -1202,7 +1207,10 @@
       if (skip) return;
       if (!OPT.autohide) return;
       if (!playerReady || player.getPlayerState() !== 1) return;
-      hideControlsTimer = setTimeout(function () { controlsEl.classList.add('faded'); }, OPT.autohide);
+      hideControlsTimer = setTimeout(function () {
+        controlsEl.classList.add('faded');
+        centerLayer.classList.add('faded');
+      }, OPT.autohide);
     }
     stage.addEventListener('mousemove', function () { showControlsBar(); });
 
