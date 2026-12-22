@@ -107,16 +107,21 @@
     .cover {
       position: absolute;
       inset: 0;
-      display: none;
+      display: flex;
       align-items: center;
       justify-content: center;
       background-size: cover;
       background-position: center;
       z-index: 6;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease;
+      will-change: opacity;
     }
 
     .cover.show {
-      display: flex;
+      opacity: 1;
+      pointer-events: auto;
     }
 
     .cover .scrim {
@@ -309,22 +314,22 @@
 
     #seek-buffered {
       position: absolute;
-      top: 0;
-      left: 0;
-      height: 100%;
+      inset: 0;
       border-radius: 2px;
       background: rgba(255, 255, 255, 0.4);
-      width: 0%;
+      transform-origin: left center;
+      transform: scaleX(0);
+      will-change: transform;
     }
 
     #seek-played {
       position: absolute;
-      top: 0;
-      left: 0;
-      height: 100%;
+      inset: 0;
       border-radius: 2px;
       background: var(--accent);
-      width: 0%;
+      transform-origin: left center;
+      transform: scaleX(0);
+      will-change: transform;
     }
 
     #seek-thumb {
@@ -337,6 +342,7 @@
       transform: translate(-50%, -50%);
       left: 0%;
       box-shadow: 0 0 0 4px rgba(255, 255, 255, 0.15);
+      will-change: left;
     }
 
     /* three-zone grid keeps the transport buttons visually centered
@@ -703,6 +709,9 @@
     var duration = 0, seekDragging = false, volDragging = false;
     var pendingVideoId = null, currentVideoId = null, hasStarted = false;
     var startupCoverTimer = null, hideControlsTimer = null;
+    var progressTimer = null, seekLockUntil = 0, pendingSeekTarget = null;
+    var lastStateName = 'unstarted';
+    var pendingCommands = [];
     var lastTapTime = 0, lastTapSide = null;
     var endStopFired = false;
     var currentEndTarget = null;
@@ -731,6 +740,8 @@
       showRewind: toBool(qp.get('show_rewind'), true),
       showFullscreen: toBool(qp.get('show_fullscreen'), true)
     };
+    OPT.pauseCover = toBool(qp.get('pause_cover'), OPT.showControls);
+    OPT.captions = toBool(qp.get('captions'), false);
     OPT.mute = toBool(qp.get('mute'), false) || (OPT.autoplay && qp.get('mute') !== '0');
     var autoplayForcedMute = OPT.autoplay && qp.get('mute') !== '0' && qp.get('mute') !== '1';
 
@@ -863,9 +874,12 @@
     }
 
     function loadVideo(videoId) {
+      stopProgressLoop();
       currentVideoId = videoId;
       hasStarted = false;
       endStopFired = false;
+      pendingSeekTarget = null;
+      seekLockUntil = 0;
       clearTimeout(startupCoverTimer);
       stage.classList.add('ready');
 
@@ -918,14 +932,48 @@
 
     function onPlayerReady() {
       playerReady = true;
+      if (!OPT.captions) {
+        try { player.unloadModule('captions'); } catch (e) { }
+        try { player.unloadModule('cc'); } catch (e) { }
+      }
       if (OPT.mute) { player.mute(); setMuteIcon(true); } else { player.unMute(); player.setVolume(100); }
       if (autoplayForcedMute) document.getElementById('unmute-pill').classList.add('show');
 
-      duration = player.getDuration();
+      duration = player.getDuration() || 0;
       document.getElementById('duration-label').textContent = formatTime(duration);
       populateQualities();
-      setInterval(updateProgress, 400);
+      flushPendingCommands();
       notifyHost('onReady', { videoId: currentVideoId, duration: duration });
+      updateProgress();
+    }
+
+    function startProgressLoop() {
+      if (progressTimer) return;
+      progressTimer = setInterval(updateProgress, 250);
+    }
+
+    function stopProgressLoop() {
+      if (!progressTimer) return;
+      clearInterval(progressTimer);
+      progressTimer = null;
+    }
+
+    function queueOrRunCommand(command, value) {
+      if (!playerReady) {
+        // Keep only the latest command of each type before ready so startup is snappy.
+        pendingCommands = pendingCommands.filter(function (c) { return c.command !== command; });
+        pendingCommands.push({ command: command, value: value });
+        return;
+      }
+      executeCommand(command, value);
+    }
+
+    function flushPendingCommands() {
+      var queued = pendingCommands;
+      pendingCommands = [];
+      for (var i = 0; i < queued.length; i++) {
+        executeCommand(queued[i].command, queued[i].value);
+      }
     }
 
     function onPlayerError(e) {
@@ -956,32 +1004,47 @@
 
     function onPlayerStateChange(e) {
       var stateNames = { '-1': 'unstarted', 0: 'ended', 1: 'playing', 2: 'paused', 3: 'buffering', 5: 'cued' };
-      notifyHost('onStateChange', { state: stateNames[e.data] || e.data });
+      lastStateName = stateNames[e.data] || String(e.data);
+      notifyHost('onStateChange', { state: lastStateName });
       document.getElementById('buffering').classList.toggle('show', e.data === 3);
 
       if (e.data === 1) {
         setPlayIcon(false);
-        duration = player.getDuration();
+        var d = player.getDuration();
+        if (d > 0) duration = d;
         document.getElementById('duration-label').textContent = formatTime(duration);
         endStopFired = false;
+        if (!OPT.captions) {
+          try { player.unloadModule('captions'); } catch (err) { }
+          try { player.unloadModule('cc'); } catch (err) { }
+        }
         if (!hasStarted) {
           hasStarted = true;
           clearTimeout(startupCoverTimer);
-          startupCoverTimer = setTimeout(hideAllCovers, 800);
+          startupCoverTimer = setTimeout(hideAllCovers, 120);
         } else {
           hideAllCovers();
         }
+        startProgressLoop();
+        updateProgress();
         scheduleAutoHide();
+      } else if (e.data === 3) {
+        startProgressLoop();
       } else if (e.data === 2) {
+        stopProgressLoop();
         clearTimeout(startupCoverTimer);
-        showCover('cover-paused');
+        if (OPT.pauseCover) showCover('cover-paused');
+        else hideAllCovers();
         setPlayIcon(true);
         showControlsBar();
+        updateProgress();
       } else if (e.data === 0) {
+        stopProgressLoop();
         clearTimeout(startupCoverTimer);
         if (!OPT.loop) showCover('cover-ended');
         setPlayIcon(true);
         showControlsBar();
+        updateProgress();
       }
     }
 
@@ -1005,20 +1068,35 @@
     }
 
     /* ---------------------------------------------------------------------------
-       Progress / seek / buffer
+       Progress / seek / buffer (GPU-composited scaleX, anti-snapback lock)
     --------------------------------------------------------------------------- */
+    var playedEl = document.getElementById('seek-played');
+    var bufferedEl = document.getElementById('seek-buffered');
+    var thumbEl = document.getElementById('seek-thumb');
+    var curLabelEl = document.getElementById('current-time-label');
+
+    function renderProgressBar(ratio) {
+      ratio = Math.max(0, Math.min(1, ratio || 0));
+      playedEl.style.transform = 'scaleX(' + ratio + ')';
+      thumbEl.style.left = (ratio * 100) + '%';
+      curLabelEl.textContent = formatTime(ratio * duration);
+    }
+
     function updateProgress() {
       if (!playerReady) return;
-      var current = player.getCurrentTime();
+      var now = Date.now();
+      var rawCurrent = player.getCurrentTime ? player.getCurrentTime() : 0;
+      var d = player.getDuration ? player.getDuration() : duration;
+      if (d > 0) duration = d;
       var loaded = player.getVideoLoadedFraction ? player.getVideoLoadedFraction() : 0;
+      // Avoid stale YouTube currentTime snapping the scrubber backward right after seek().
+      var current = (pendingSeekTarget !== null && now < seekLockUntil) ? pendingSeekTarget : rawCurrent;
+      if (pendingSeekTarget !== null && now >= seekLockUntil) pendingSeekTarget = null;
 
       if (!seekDragging) {
-        var pct = duration ? (current / duration) * 100 : 0;
-        document.getElementById('seek-played').style.width = pct + '%';
-        document.getElementById('seek-thumb').style.left = pct + '%';
-        document.getElementById('current-time-label').textContent = formatTime(current);
+        renderProgressBar(duration > 0 ? current / duration : 0);
       }
-      document.getElementById('seek-buffered').style.width = (loaded * 100) + '%';
+      bufferedEl.style.transform = 'scaleX(' + Math.max(0, Math.min(1, loaded || 0)) + ')';
 
       if (OPT.end && !endStopFired && current >= OPT.end) {
         endStopFired = true;
@@ -1028,27 +1106,48 @@
       notifyHost('onProgress', { currentTime: current, duration: duration, buffered: loaded });
     }
 
-    function seekToRatio(ratio) {
+    function performSeek(seconds, allowSeekAhead) {
+      var target = Math.max(0, duration > 0 ? Math.min(duration, Number(seconds) || 0) : (Number(seconds) || 0));
+      pendingSeekTarget = target;
+      seekLockUntil = Date.now() + 450;
+      renderProgressBar(duration > 0 ? target / duration : 0);
+      if (playerReady) {
+        player.seekTo(target, allowSeekAhead !== false);
+        notifyHost('onProgress', {
+          currentTime: target,
+          duration: duration,
+          buffered: player.getVideoLoadedFraction ? player.getVideoLoadedFraction() : 0
+        });
+      }
+    }
+
+    function seekToRatio(ratio, commit) {
       ratio = Math.max(0, Math.min(1, ratio));
-      if (playerReady) player.seekTo(ratio * duration, true);
-      document.getElementById('seek-played').style.width = (ratio * 100) + '%';
-      document.getElementById('seek-thumb').style.left = (ratio * 100) + '%';
-      document.getElementById('current-time-label').textContent = formatTime(ratio * duration);
+      renderProgressBar(ratio);
+      if (commit && playerReady) {
+        performSeek(ratio * duration, true);
+      }
     }
 
     var seekWrap = document.getElementById('seek-track-wrap');
     function ratioFromEvent(evt) {
       var rect = seekWrap.getBoundingClientRect();
       var x = (evt.touches ? evt.touches[0].clientX : evt.clientX) - rect.left;
-      return x / rect.width;
+      return rect.width > 0 ? x / rect.width : 0;
     }
     seekWrap.addEventListener('pointerdown', function (evt) {
       seekDragging = true;
-      seekToRatio(ratioFromEvent(evt));
+      var lastRatio = ratioFromEvent(evt);
+      seekToRatio(lastRatio, false);
       showControlsBar(true);
-      var move = function (e) { seekToRatio(ratioFromEvent(e)); };
-      var up = function () {
+      var move = function (e) {
+        lastRatio = ratioFromEvent(e);
+        seekToRatio(lastRatio, false);
+      };
+      var up = function (e) {
         seekDragging = false;
+        lastRatio = ratioFromEvent(e);
+        seekToRatio(lastRatio, true);
         document.removeEventListener('pointermove', move);
         document.removeEventListener('pointerup', up);
         scheduleAutoHide();
@@ -1077,9 +1176,11 @@
       document.getElementById('center-icon-play').innerHTML = iconHtml;
     }
     function setMuteIcon(muted) {
-      document.getElementById('icon-vol-on').outerHTML = muted
-        ? '<svg viewBox="0 0 24 24" fill="currentColor" id="icon-vol-on"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.42.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>'
-        : '<svg viewBox="0 0 24 24" fill="currentColor" id="icon-vol-on"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0014 7.97v8.05a4.5 4.5 0 002.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>';
+      var iconEl = document.getElementById('icon-vol-on');
+      if (!iconEl) return;
+      iconEl.innerHTML = muted
+        ? '<path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.42.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/>'
+        : '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0014 7.97v8.05a4.5 4.5 0 002.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>';
     }
 
     document.getElementById('shield').addEventListener('click', function (evt) {
@@ -1232,29 +1333,59 @@
     });
 
     /* ---------------------------------------------------------------------------
-       Remote control from the Flutter host via postMessage
+       Remote control from the Flutter host (direct sync call + postMessage fallback)
        Send: { command: 'play'|'pause'|'seek'|'mute'|'unmute'|'setVolume'|
                          'loadVideo'|'setPlaybackRate'|'setQuality'|
                          'enterFullscreen'|'exitFullscreen', value: ... }
     --------------------------------------------------------------------------- */
-    window.addEventListener('message', function (e) {
-      var msg = e.data;
-      if (!msg || typeof msg !== 'object' || !msg.command) return;
-      if (msg.command === 'loadVideo') {
-        var id = extractVideoId(msg.value);
+    function executeCommand(command, value) {
+      if (command === 'loadVideo') {
+        var id = extractVideoId(typeof value === 'string' ? value : '');
         if (id) loadVideo(id);
         return;
       }
       if (!playerReady) return;
-      switch (msg.command) {
-        case 'play': player.playVideo(); break;
-        case 'pause': player.pauseVideo(); break;
-        case 'seek': player.seekTo(msg.value, true); break;
-        case 'mute': player.mute(); setMuteIcon(true); break;
-        case 'unmute': player.unMute(); setMuteIcon(false); break;
-        case 'setVolume': player.setVolume(msg.value); volBar.value = msg.value; break;
-        case 'setPlaybackRate': player.setPlaybackRate(msg.value); document.getElementById('speed-select').value = msg.value; break;
-        case 'setQuality': player.setPlaybackQuality(msg.value); break;
+      switch (command) {
+        case 'play':
+          hideAllCovers();
+          setPlayIcon(false);
+          player.playVideo();
+          break;
+        case 'pause':
+          setPlayIcon(true);
+          player.pauseVideo();
+          break;
+        case 'seek':
+          if (value && typeof value === 'object') {
+            performSeek(value.seconds, value.allowSeekAhead);
+          } else {
+            performSeek(value, true);
+          }
+          break;
+        case 'mute':
+          player.mute();
+          setMuteIcon(true);
+          break;
+        case 'unmute':
+          player.unMute();
+          setMuteIcon(false);
+          break;
+        case 'setVolume':
+          var vol = Math.max(0, Math.min(100, Number(value) || 0));
+          player.setVolume(vol);
+          volBar.value = vol;
+          setMuteIcon(vol === 0);
+          break;
+        case 'setPlaybackRate':
+          var rate = Number(value);
+          if (!isNaN(rate) && rate > 0) {
+            player.setPlaybackRate(rate);
+            document.getElementById('speed-select').value = String(rate);
+          }
+          break;
+        case 'setQuality':
+          if (value) player.setPlaybackQuality(String(value));
+          break;
         case 'enterFullscreen':
           isFullScreenMode = true;
           var inFlutter = !!(window.YoutubePlayerEvent || window.FlutterChannel || window.flutter_inappwebview);
@@ -1274,6 +1405,17 @@
           }
           break;
       }
+    }
+
+    // Synchronous direct command bridge for Flutter WebView (no postMessage event-loop hop).
+    window.__goatYtCmd = function (command, value) {
+      queueOrRunCommand(command, value);
+    };
+
+    window.addEventListener('message', function (e) {
+      var msg = e.data;
+      if (!msg || typeof msg !== 'object' || !msg.command) return;
+      queueOrRunCommand(msg.command, msg.value);
     });
 
     init();
